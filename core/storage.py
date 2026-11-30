@@ -1,7 +1,8 @@
 """Accès à Silo/MinIO. Un seul endroit pour la connexion (voir le README).
 
-Les désactivations de checksum évitent les « Connection was closed » observés
-avec les versions récentes de boto3 sur des serveurs S3-compatibles.
+Silo sous Docker Desktop (Windows) cesse parfois de répondre : dépôts ET lectures
+peuvent expirer ou être coupés. Toutes les opérations réessaient donc avec une
+NOUVELLE connexion, et les délais d'attente évitent les blocages infinis.
 """
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ import json
 import os
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 import boto3
 import pandas as pd
@@ -25,6 +26,9 @@ from botocore.exceptions import (
 ENDPOINT = os.getenv("S3_ENDPOINT_URL", "http://localhost:9000")
 ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "minioadmin")
 SECRET_KEY = os.getenv("S3_SECRET_KEY", "minioadmin")
+
+T = TypeVar("T")
+_RETRYABLE = (ConnectionClosedError, EndpointConnectionError, ReadTimeoutError)
 
 
 def get_s3():
@@ -46,36 +50,37 @@ def get_s3():
     )
 
 
+def _retry(operation: Callable[[], T], attempts: int = 4) -> T:
+    """Exécute `operation` ; en cas de coupure ou de délai dépassé, recommence
+    (l'opération crée elle-même une nouvelle connexion). Les erreurs « clé absente »
+    ou « accès refusé » ne sont PAS réessayées."""
+    last: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            return operation()
+        except _RETRYABLE as exc:
+            last = exc
+            time.sleep(1 + attempt)
+    raise last  # type: ignore[misc]
+
+
 # --- octets / texte / JSON -------------------------------------------------
-_RETRYABLE = (ConnectionClosedError, EndpointConnectionError, ReadTimeoutError)
-
-
 def write_bytes(bucket: str, key: str, data: bytes, attempts: int = 4) -> None:
-    """Dépôt d'un objet via un fichier temporaire (upload_file).
-
-    Seule cette méthode, avec upload_fileobj sans threads, a fonctionné de façon
-    fiable avec Silo sous Docker Desktop (voir scripts/diag_s3.py). En cas de
-    coupure ou de délai dépassé, on réessaie avec une NOUVELLE connexion.
-    """
+    """Dépôt via un fichier temporaire (upload_file) : seule méthode d'envoi qui a
+    fonctionné de façon fiable avec Silo ici (voir scripts/diag_s3.py)."""
     fd, path = tempfile.mkstemp(suffix=".bin")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        last: Exception | None = None
-        for attempt in range(attempts):
-            try:
-                get_s3().upload_file(path, bucket, key)
-                return
-            except _RETRYABLE as exc:
-                last = exc
-                time.sleep(1 + attempt)
-        raise last  # type: ignore[misc]
+        _retry(lambda: get_s3().upload_file(path, bucket, key), attempts)
     finally:
         os.unlink(path)
 
 
-def read_bytes(bucket: str, key: str) -> bytes:
-    return get_s3().get_object(Bucket=bucket, Key=key)["Body"].read()
+def read_bytes(bucket: str, key: str, attempts: int = 4) -> bytes:
+    return _retry(
+        lambda: get_s3().get_object(Bucket=bucket, Key=key)["Body"].read(), attempts
+    )
 
 
 def write_text(bucket: str, key: str, text: str) -> None:
@@ -96,7 +101,8 @@ def read_json(bucket: str, key: str) -> Any:
 
 # --- CSV -------------------------------------------------------------------
 def read_csv(bucket: str, key: str) -> pd.DataFrame:
-    return pd.read_csv(io.BytesIO(read_bytes(bucket, key)))
+    # lecture exacte des flottants (le lecteur par défaut de pandas ne l'est pas)
+    return pd.read_csv(io.BytesIO(read_bytes(bucket, key)), float_precision="round_trip")
 
 
 def write_csv(df: pd.DataFrame, bucket: str, key: str) -> None:
@@ -106,7 +112,7 @@ def write_csv(df: pd.DataFrame, bucket: str, key: str) -> None:
 # --- exploration -----------------------------------------------------------
 def exists(bucket: str, key: str) -> bool:
     try:
-        get_s3().head_object(Bucket=bucket, Key=key)
+        _retry(lambda: get_s3().head_object(Bucket=bucket, Key=key))
         return True
     except ClientError as e:
         if e.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
@@ -115,8 +121,11 @@ def exists(bucket: str, key: str) -> bool:
 
 
 def list_keys(bucket: str, prefix: str = "") -> list[str]:
-    keys: list[str] = []
-    paginator = get_s3().get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-        keys.extend(obj["Key"] for obj in page.get("Contents", []))
-    return keys
+    def _list() -> list[str]:
+        keys: list[str] = []
+        paginator = get_s3().get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+            keys.extend(obj["Key"] for obj in page.get("Contents", []))
+        return keys
+
+    return _retry(_list)
