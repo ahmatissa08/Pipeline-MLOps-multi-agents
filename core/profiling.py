@@ -23,6 +23,7 @@ HIGH_CARDINALITY = 50  # catégorielle à plus de 50 valeurs : signalée
 INT_TARGET_MAX_CLASSES = 10  # cible entière jusqu'à 10 valeurs : classification
 MAX_CLASSES_WARN = 20  # au-delà, une cible textuelle est suspecte
 MISSING_TOKENS = {"", "?"}  # en plus de ceux que pandas reconnaît déjà
+MAX_DUPLICATE_SHARE = 0.10  # au-delà, les lignes identiques sont des observations répétées : conservées
 
 
 # ---------------------------------------------------------------------------
@@ -238,9 +239,14 @@ def _looks_like_id(s: pd.Series) -> bool:
 
 
 def clean_dataframe(
-    df: pd.DataFrame, target: str, protected: Iterable[str] = ()
+    df: pd.DataFrame, target: str, protected: Iterable[str] = (),
+    max_duplicate_share: float = MAX_DUPLICATE_SHARE,
 ) -> tuple[pd.DataFrame, dict]:
-    """Nettoie sans fuite. `protected` : colonnes jamais supprimées (ex. sensibles)."""
+    """Nettoie sans fuite. `protected` : colonnes jamais supprimées (ex. sensibles).
+
+    Les doublons exacts ne sont supprimés que s'ils sont rares (au plus `max_duplicate_share` des
+    lignes) : au-delà, ce sont des observations répétées (données surtout catégorielles, comptages)
+    et les supprimer détruirait l'information de fréquence."""
     if target not in df.columns:
         raise AgentError(f"Colonne cible absente du dataset : {target!r}")
     protected = set(protected) & set(df.columns)
@@ -287,16 +293,26 @@ def clean_dataframe(
     out = out[out[target].notna()]
     report["rows_dropped_missing_target"] = int(n0 - len(out))
 
-    # 3. Doublons exacts (supprimés avant le découpage : pas de fuite entre train et test)
+    # 3. Doublons exacts : supprimés s'ils sont rares (pas de fuite entre train et test)
+    warnings: list[str] = []
     dup = out.duplicated()
-    report["duplicates_dropped"] = int(dup.sum())
-    out = out[~dup].reset_index(drop=True)
+    report["duplicates_found"] = int(dup.sum())
+    if len(out) and float(dup.mean()) <= max_duplicate_share:
+        report["duplicates_dropped"] = int(dup.sum())
+        out = out[~dup].reset_index(drop=True)
+    else:
+        report["duplicates_dropped"] = 0
+        out = out.reset_index(drop=True)
+        warnings.append(
+            f"{int(dup.sum())} lignes identiques sur {len(out)} ({float(dup.mean()):.0%}) : trop "
+            "nombreuses pour être des erreurs, elles sont conservées comme observations répétées ; "
+            "l'évaluation peut être optimiste si les mêmes lignes se retrouvent en entraînement et en test."
+        )
     if len(out) == 0:
         raise AgentError("Plus aucune ligne exploitable après nettoyage.")
 
     # 4. Colonnes inutilisables
     dropped: dict[str, str] = {}
-    warnings: list[str] = []
     n = len(out)
     for col in out.columns:
         if col == target:

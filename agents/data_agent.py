@@ -20,11 +20,15 @@ from core.contract import (
     make_decision,
     raw_key,
 )
+from core.ingest import read_dataset_csv, resolve_column
 from core.profiling import clean_dataframe, detect_task, profile_dataframe
-from core.storage import read_csv, read_text, write_bytes, write_json
+from core.storage import read_bytes, read_text, write_bytes, write_json
 
 AGENT = "data"
 _CLASSIFICATION = ("binary", "multiclass")
+MIN_ROWS = 30  # en dessous : impossible d'entraîner ET d'évaluer
+WARN_ROWS = 200
+MAX_COLUMNS_LISTED = 30
 
 
 def load_dataset_config(
@@ -70,31 +74,50 @@ def _run(state: PipelineState) -> dict:
     version = int(state.get("dataset_version", 1))
     decisions = []
 
-    # 1. Lecture
-    df_raw = read_csv(BUCKET_RAW, raw_key(name, version))
-    config, warnings = load_dataset_config(
-        name, version, list(df_raw.columns), state.get("config")
-    )
-    target = config["target"]
-    if target not in df_raw.columns:
+    # 1. Lecture tolérante (encodage, séparateur, virgules décimales) puis configuration
+    df_raw, ingest_info = read_dataset_csv(read_bytes(BUCKET_RAW, raw_key(name, version)))
+    if df_raw.shape[1] < 2:
         raise AgentError(
-            f"Colonne cible {target!r} absente. Colonnes disponibles : {list(df_raw.columns)}"
+            "Une seule colonne détectée : il faut au moins une variable explicative et une cible. "
+            f"Séparateur détecté : {ingest_info['delimiter']!r}. Vérifiez le format du fichier."
         )
-    sensitive = [c for c in config.get("sensitive_features", []) if c in df_raw.columns]
-    for c in config.get("sensitive_features", []):
-        if c not in df_raw.columns:
-            warnings.append(f"Colonne sensible {c!r} introuvable : ignorée.")
+    columns = list(df_raw.columns)
+    config, warnings = load_dataset_config(name, version, columns, state.get("config"))
+    warnings = list(ingest_info["warnings"]) + warnings
+    target, note = resolve_column(config["target"], columns)
+    if target is None:
+        listed = columns[:MAX_COLUMNS_LISTED] + (["..."] if len(columns) > MAX_COLUMNS_LISTED else [])
+        raise AgentError(f"Colonne cible {config['target']!r} absente. Colonnes disponibles : {listed}."
+                         + (f" {note}" if note else ""))
+    if note:
+        warnings.append(note[0].upper() + note[1:] + ".")
+    sensitive = []
+    for wanted in config.get("sensitive_features", []):
+        found, hint = resolve_column(wanted, columns)
+        if found is None:
+            warnings.append(f"Colonne sensible {wanted!r} introuvable : ignorée." + (f" {hint}" if hint else ""))
+        else:
+            sensitive.append(found)
+    config["sensitive_features"] = sensitive
     decisions.append(
         make_decision(
             AGENT, "lecture", f"dataset {name} v{version} chargé",
-            f"{len(df_raw)} lignes, {df_raw.shape[1]} colonnes ; cible = {target!r}",
+            f"{len(df_raw)} lignes, {df_raw.shape[1]} colonnes ; cible = {target!r} ; encodage "
+            f"{ingest_info['encoding']}, séparateur {ingest_info['delimiter']!r}"
+            + (f" ; corrections : {ingest_info['warnings']}" if ingest_info["warnings"] else ""),
         )
     )
 
     # 2. Nettoyage sans fuite d'information
     df, report = clean_dataframe(df_raw, target, protected=sensitive)
     warnings += report.get("warnings", [])
+    report["ingestion"] = {k: v for k, v in ingest_info.items() if k != "warnings"}
     dropped = report["columns_dropped"]
+    if report["rows_after"] < MIN_ROWS:
+        raise AgentError(f"Seulement {report['rows_after']} ligne(s) exploitable(s) après nettoyage : "
+                         f"trop peu pour entraîner et évaluer un modèle (minimum {MIN_ROWS}).")
+    if report["rows_after"] < WARN_ROWS:
+        warnings.append(f"Peu de lignes ({report['rows_after']}) : les métriques seront peu fiables.")
     decisions.append(
         make_decision(
             AGENT, "nettoyage", f"{report['rows_before']} -> {report['rows_after']} lignes",
