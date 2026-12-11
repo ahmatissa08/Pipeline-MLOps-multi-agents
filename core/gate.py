@@ -64,8 +64,12 @@ def evaluate_gate(qa: dict, cfg: dict, task_type: str) -> GateSection:
         record("robust_to_noise", True, "aucune variable numérique : robustesse sans objet")
     else:
         limit = section["max_metric_drop_under_noise"]
+        extra = ""
+        if rob.get("multiplicative_features"):
+            extra = (f" ; bruit multiplicatif pour {rob['multiplicative_features']}"
+                     f" (protocole initial tout additif : {rob['relative_drop_additive']:.1%})")
         record("robust_to_noise", rob["relative_drop"] <= limit,
-               f"perte relative sous bruit {rob['relative_drop']:.1%} (maximum {limit:.0%})")
+               f"perte relative sous bruit {rob['relative_drop']:.1%} (maximum {limit:.0%}){extra}")
 
     # 4. Cohérence train/test
     drift = qa["drift"]
@@ -83,12 +87,34 @@ def evaluate_gate(qa: dict, cfg: dict, task_type: str) -> GateSection:
         record("fairness", False, "colonnes sensibles déclarées mais inexploitables : vérification humaine requise")
     elif task_type == "binary":
         parts, ok = [], True
-        for key, limit_key in (("max_demographic_parity_difference", "max_demographic_parity_difference"),
-                               ("max_equalized_odds_difference", "max_equalized_odds_difference")):
-            if key in fair and limit_key in fcfg:
-                good = fair[key] <= fcfg[limit_key]
-                ok &= good
-                parts.append(f"{key.replace('max_', '')} {fair[key]:.3f} (maximum {fcfg[limit_key]:.2f})")
+        if "max_demographic_parity_excess" in fcfg:
+            # Critère révisé : le modèle ne doit pas AGGRAVER l'écart déjà présent dans les données
+            if "max_demographic_parity_excess" not in fair:
+                ok = False
+                parts.append("rapport QA sans écart des données : relancer l'Agent QA")
+            else:
+                suffix = ".demographic_parity_excess"
+                per_feature = {k[: -len(suffix)]: v for k, v in fair.items() if k.endswith(suffix)}
+                worst = max(per_feature, key=per_feature.get) if per_feature else None
+                excess, limit_x = fair["max_demographic_parity_excess"], fcfg["max_demographic_parity_excess"]
+                ok &= excess <= limit_x
+                if worst is not None:
+                    parts.append(
+                        f"parité démographique {fair[worst + '.demographic_parity_difference']:.3f} pour "
+                        f"« {worst} » (écart des données {fair[worst + '.base_rate_gap']:.3f}, excès du "
+                        f"modèle {excess:+.3f}, maximum {limit_x:.2f})")
+                else:
+                    parts.append(f"excès de parité démographique {excess:+.3f} (maximum {limit_x:.2f})")
+        elif "max_demographic_parity_difference" in fcfg and "max_demographic_parity_difference" in fair:
+            good = fair["max_demographic_parity_difference"] <= fcfg["max_demographic_parity_difference"]
+            ok &= good  # ancien critère absolu, conservé pour les anciennes configurations
+            parts.append(f"parité démographique {fair['max_demographic_parity_difference']:.3f} "
+                         f"(maximum {fcfg['max_demographic_parity_difference']:.2f})")
+        if "max_equalized_odds_difference" in fair and "max_equalized_odds_difference" in fcfg:
+            good = fair["max_equalized_odds_difference"] <= fcfg["max_equalized_odds_difference"]
+            ok &= good
+            parts.append(f"chances égalisées {fair['max_equalized_odds_difference']:.3f} "
+                         f"(maximum {fcfg['max_equalized_odds_difference']:.2f})")
         record("fairness", ok, "équité : " + " ; ".join(parts))
     else:
         limit = fcfg.get("max_relative_metric_gap", 0.25)

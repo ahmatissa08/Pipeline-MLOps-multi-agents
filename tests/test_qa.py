@@ -78,6 +78,28 @@ def test_robustesse_sans_variable_numerique_renvoie_none():
     assert robustness_check(model, X_te, y_te, "multiclass", []) is None
 
 
+def test_bruit_multiplicatif_epargne_les_variables_a_valeur_dominante():
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import Pipeline
+
+    rng = np.random.default_rng(0)
+    n = 4000
+    gain = np.where(rng.random(n) < 0.9, 0.0, rng.uniform(1000, 20000, n))  # 90 % de zéros
+    age = rng.integers(20, 70, n).astype(float)
+    y = pd.Series(np.where((gain > 0) | (age > 60), "oui", "non"))
+    X = pd.DataFrame({"gain": gain, "age": age})
+    model = Pipeline([("m", LogisticRegression(max_iter=2000))]).fit(X, y)
+    r = robustness_check(model, X, y, "binary", ["gain", "age"])
+    assert r["multiplicative_features"] == ["gain"]
+    assert r["relative_drop_additive"] > 0.05 > r["relative_drop"]  # l'artefact additif disparaît
+
+
+def test_variable_sans_valeur_dominante_garde_le_bruit_additif():
+    model, _, X_te, _, y_te, profile = _wine()
+    r = robustness_check(model, X_te, y_te, "multiclass", profile["numeric_features"])
+    assert r["multiplicative_features"] == [] and r["relative_drop"] == pytest.approx(r["relative_drop_additive"])
+
+
 # --- dérive -------------------------------------------------------------------------
 def test_derive_nulle_sur_decoupage_aleatoire_et_detectee_si_decalage():
     _, X_tr, X_te, _, _, profile = _wine()
@@ -112,6 +134,8 @@ def test_equite_chiffres_connus_a_la_main():
     d = rep["features"]["sexe"]
     assert d["demographic_parity_difference"] == pytest.approx(0.5)
     assert d["equalized_odds_difference"] == pytest.approx(0.6)  # max(|0.8-0.2|, |0.4-0.0|)
+    assert d["base_rate_gap"] == pytest.approx(0.0)  # 50 % de « oui » réels dans chaque groupe
+    assert d["demographic_parity_excess"] == pytest.approx(0.5)  # tout l'écart vient du modèle
     flat = flatten_fairness(rep)
     assert flat["max_demographic_parity_difference"] == pytest.approx(0.5)
     assert all(isinstance(v, float) for v in flat.values())
@@ -134,18 +158,28 @@ def test_equite_identique_a_fairlearn_si_installe():
 def test_equite_sans_colonne_sensible_est_none_et_petits_groupes_ignores():
     model, _, X_te, _, y_te, _ = _wine()
     assert fairness_report(model, X_te, y_te, [], "multiclass") is None
-    X = pd.DataFrame({"g": ["a"] * 100 + ["b"] * (MIN_GROUP_SIZE - 1)})
-    y = pd.Series(["non"] * 129)
-    rep = fairness_report(_Fixe(["non"] * 129), X, y, ["g"], "binary")
+    X = pd.DataFrame({"g": ["a"] * 200 + ["b"] * (MIN_GROUP_SIZE - 1)})
+    y = pd.Series(["non"] * (200 + MIN_GROUP_SIZE - 1))
+    rep = fairness_report(_Fixe(["non"] * (200 + MIN_GROUP_SIZE - 1)), X, y, ["g"], "binary")
     assert rep["features"] == {} and rep["skipped"] and rep["summary"] == {}
 
 
 def test_equite_variable_continue_decoupee_en_tranches():
     rng = np.random.default_rng(1)
-    X = pd.DataFrame({"age": rng.integers(18, 80, 400)})
-    y = pd.Series(rng.choice(["non", "oui"], 400))
-    rep = fairness_report(_Fixe(rng.choice(["non", "oui"], 400)), X, y, ["age"], "binary")
+    X = pd.DataFrame({"age": rng.integers(18, 80, 1200)})
+    y = pd.Series(rng.choice(["non", "oui"], 1200))
+    rep = fairness_report(_Fixe(rng.choice(["non", "oui"], 1200)), X, y, ["age"], "binary")
     assert 2 <= len(rep["features"]["age"]["groups"]) <= 4
+
+
+def test_modele_qui_reproduit_l_ecart_des_donnees_a_un_exces_nul():
+    n = 400
+    X = pd.DataFrame({"g": ["a"] * n + ["b"] * n})
+    y = pd.Series(["oui"] * 200 + ["non"] * 200 + ["oui"] * 80 + ["non"] * 320)  # taux réels 0.5 et 0.2
+    rep = fairness_report(_Fixe(y.to_numpy()), X, y, ["g"], "binary")  # modèle parfait
+    d = rep["features"]["g"]
+    assert d["demographic_parity_difference"] == pytest.approx(0.3)
+    assert d["base_rate_gap"] == pytest.approx(0.3) and d["demographic_parity_excess"] == pytest.approx(0.0)
 
 
 # --- quality gate ---------------------------------------------------------------------
@@ -153,7 +187,7 @@ CFG = {
     "classification": {
         "min_gain_over_dummy": 0.10, "max_regression_vs_production": 0.02,
         "max_metric_drop_under_noise": 0.05, "max_drifted_share": 0.30,
-        "fairness": {"max_demographic_parity_difference": 0.20,
+        "fairness": {"max_demographic_parity_excess": 0.05,
                      "max_equalized_odds_difference": 0.30, "max_relative_metric_gap": 0.25},
     },
     "regression": {
@@ -190,9 +224,9 @@ def test_gate_promeut_quand_tout_est_bon():
         ({"production_status": "compared", "production_metrics": {"f1_macro": 0.90}},
          "no_regression_vs_production"),
         ({"production_status": "erreur : KeyError"}, "no_regression_vs_production"),
-        ({"fairness": {"max_demographic_parity_difference": 0.35}}, "fairness"),
-        ({"fairness": {"max_demographic_parity_difference": 0.10, "max_equalized_odds_difference": 0.55}},
-         "fairness"),
+        ({"fairness": {"max_demographic_parity_excess": 0.12, "max_equalized_odds_difference": 0.10}}, "fairness"),
+        ({"fairness": {"max_demographic_parity_excess": 0.01, "max_equalized_odds_difference": 0.55}}, "fairness"),
+        ({"fairness": {"max_demographic_parity_difference": 0.10}}, "fairness"),  # ancien rapport : refusé
         ({"fairness": {}}, "fairness"),
     ],
 )
@@ -227,3 +261,22 @@ def test_gate_multiclasse_utilise_l_ecart_relatif_de_metrique():
 def test_gate_configuration_incomplete_refusee():
     with pytest.raises(AgentError):
         evaluate_gate(_qa(), {"regression": CFG["regression"]}, "binary")
+
+
+def test_gate_juge_l_exces_et_affiche_les_deux_chiffres():
+    fair = {"max_demographic_parity_excess": 0.004, "max_equalized_odds_difference": 0.2,
+            "race.demographic_parity_excess": 0.004, "race.demographic_parity_difference": 0.213,
+            "race.base_rate_gap": 0.209}
+    g = evaluate_gate(_qa(fairness=fair), CFG, "binary")
+    assert g["checks"]["fairness"] is True
+    line = [r for r in g["reasons"] if "équité" in r][0]
+    assert "0.213" in line and "0.209" in line and "race" in line
+
+
+def test_petits_groupes_ecartes_sont_signales_jamais_en_silence():
+    X = pd.DataFrame({"g": ["a"] * 300 + ["b"] * 300 + ["rare"] * 40})
+    y = pd.Series(["oui", "non"] * 320)
+    rep = fairness_report(_Fixe(y.to_numpy()), X, y, ["g"], "binary")
+    assert set(rep["features"]["g"]["groups"]) == {"a", "b"}
+    assert rep["features"]["g"]["ignored_groups"] == {"rare": 40}
+    assert any("rare" in note for note in rep["skipped"])
