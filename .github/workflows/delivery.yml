@@ -1,0 +1,80 @@
+name: Livraison MLOps
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        required: true
+        options: [train, deploy]
+      dataset:
+        description: Dataset déjà déposé dans Silo (phase train)
+        type: string
+        default: adult
+      run_id:
+        description: Identifiant exact après approbation humaine (phase deploy)
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: mlops-persistent-backend
+  cancel-in-progress: false
+env:
+  S3_ENDPOINT_URL: ${{ vars.MLOPS_S3_ENDPOINT }}
+  S3_ACCESS_KEY: ${{ secrets.MLOPS_S3_ACCESS_KEY }}
+  S3_SECRET_KEY: ${{ secrets.MLOPS_S3_SECRET_KEY }}
+  MLFLOW_TRACKING_URI: ${{ vars.MLOPS_MLFLOW_TRACKING_URI }}
+  MLFLOW_S3_ENDPOINT_URL: ${{ vars.MLOPS_S3_ENDPOINT }}
+  AWS_ACCESS_KEY_ID: ${{ secrets.MLOPS_S3_ACCESS_KEY }}
+  AWS_SECRET_ACCESS_KEY: ${{ secrets.MLOPS_S3_SECRET_KEY }}
+jobs:
+  train:
+    if: ${{ vars.MLOPS_DELIVERY_ENABLED == 'true' && github.ref_name == github.event.repository.default_branch && inputs.phase == 'train' }}
+    runs-on: [self-hosted, linux, mlops-release]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Entraîner et attendre l’approbation dans Silo
+        env:
+          DATASET: ${{ inputs.dataset }}
+        run: |
+          test -n "$S3_ENDPOINT_URL" && test -n "$MLFLOW_TRACKING_URI"
+          test -n "$S3_ACCESS_KEY" && test -n "$S3_SECRET_KEY"
+          python -m venv "$RUNNER_TEMP/mlops-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          source "$RUNNER_TEMP/mlops-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/bin/activate"
+          pip install -r requirements-agents.txt -r requirements-orchestrator.txt
+          python -m scripts.ci_gate "$DATASET"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mlops-gate-evidence
+          path: .ci-evidence/gate.json
+          include-hidden-files: true
+          if-no-files-found: error
+  deploy:
+    if: ${{ vars.MLOPS_DELIVERY_ENABLED == 'true' && github.ref_name == github.event.repository.default_branch && inputs.phase == 'deploy' }}
+    runs-on: [self-hosted, linux, mlops-release]
+    environment: mlops-deployment
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Reprendre le run et servir le modèle approuvé
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          KUBE_CONTEXT: ${{ vars.MLOPS_KUBE_CONTEXT }}
+          NAMESPACE: ${{ vars.MLOPS_KUBE_NAMESPACE }}
+          REPOSITORY: ${{ vars.MLOPS_IMAGE_REPOSITORY }}
+          SAMPLE: ${{ vars.MLOPS_SMOKE_SAMPLE }}
+        run: |
+          test -n "$S3_ENDPOINT_URL" && test -n "$S3_ACCESS_KEY" && test -n "$S3_SECRET_KEY"
+          test -n "$RUN_ID" && test -n "$KUBE_CONTEXT" && test -n "$NAMESPACE" && test -n "$REPOSITORY"
+          test -n "$SAMPLE" && test -f "$SAMPLE"
+          python -m venv "$RUNNER_TEMP/mlops-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          source "$RUNNER_TEMP/mlops-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/bin/activate"
+          pip install -r requirements-agents.txt -r requirements-orchestrator.txt
+          python -m orchestrator.graph resume "$RUN_ID"
+          python -m scripts.deploy_release "$RUN_ID" --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --repository "$REPOSITORY" --sample "$SAMPLE" --apply --push
