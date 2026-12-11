@@ -2,6 +2,7 @@ name: MLOps pipeline
 on:
   push:
     branches: [main, 'test/ci-wine-20261211']
+    paths-ignore: ['.ci-approvals/**']
   pull_request:
   workflow_dispatch:
 permissions:
