@@ -9,11 +9,14 @@ Règles de sécurité (contrat, section 7) :
 from __future__ import annotations
 
 import json
+import os
 import re
+from typing import Callable
 
-from core.contract import Candidate
+from core.contract import AgentError, Candidate
 from core.modeling import ALLOWED_ESTIMATORS, PARAM_BOUNDS, PARAM_WHITELIST
 
+LLMClient = Callable[[str], str]  # prend un prompt, renvoie le texte de la réponse
 MAX_RESPONSE_CHARS = 20_000
 
 
@@ -76,3 +79,23 @@ def parse_response(text: str) -> list[Candidate]:
             }
         )
     return candidates
+
+
+def default_client() -> LLMClient:
+    """Client réel, configuré par variables d'environnement (jamais de clé dans le code)."""
+    provider = os.getenv("LLM_PROVIDER", "").lower()
+    model = os.getenv("LLM_MODEL", "")
+    if not provider or not model:
+        raise RuntimeError("LLM non configuré : définir LLM_PROVIDER et LLM_MODEL")
+    raise RuntimeError(f"Fournisseur LLM non encore implémenté : {provider!r}")
+
+
+def propose_with_llm(
+    profile: dict, task_type: str, client: LLMClient | None = None
+) -> list[Candidate]:
+    """Point d'entrée appelé par agents.training_agent._propose."""
+    if task_type not in ALLOWED_ESTIMATORS:
+        raise AgentError(f"Type de tâche inconnu : {task_type!r}")
+    client = client or default_client()
+    prompt = build_prompt(build_summary(profile, task_type), task_type)
+    return parse_response(client(prompt))
