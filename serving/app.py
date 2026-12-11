@@ -1,41 +1,55 @@
-"""FastAPI inference service. Set MODEL_PATH to choose the model artifact."""
+"""Serve the fitted pipeline from an approved registry release."""
+import hashlib
+import json
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
+
 import joblib
 import pandas as pd
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool, StrictFloat, StrictInt, StrictStr
 
-MODEL_PATH = Path(os.getenv("MODEL_PATH", "artifacts/model.joblib"))
-app = FastAPI(title="MLOps Model API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app):
+    root = Path(os.getenv("MODEL_DIR", "/app/model"))
+    meta = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
+    schema = json.loads((root / "schema.json").read_text(encoding="utf-8"))
+    path = root / "model.joblib"
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != meta["model_sha256"] or not meta.get("approved_by"):
+        raise RuntimeError("Approved artifact identity check failed")
+    model = joblib.load(path)
+    names = list(model.feature_names_in_)
+    if len(names) != len(schema["features"]) or set(names) != {f["name"] for f in schema["features"]}:
+        raise RuntimeError("Model and schema disagree")
+    app.state.model, app.state.names, app.state.meta = model, names, meta
+    yield
+
+
+app = FastAPI(title="MLOps Model API", lifespan=lifespan)
 
 
 class PredictionRequest(BaseModel):
-    features: list[float]
-
-
-def load_bundle():
-    if not MODEL_PATH.exists():
-        raise RuntimeError(f"Model artifact not found: {MODEL_PATH}. Run the pipeline first.")
-    return joblib.load(MODEL_PATH)
+    features: dict[str, StrictInt | StrictFloat | StrictBool | StrictStr | None]
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_loaded": MODEL_PATH.exists()}
+    meta = app.state.meta
+    return {"status": "ready", "run_id": meta["run_id"], "model_version": meta["model_version"],
+            "model_sha256": meta["model_sha256"]}
 
 
 @app.post("/predict")
 def predict(request: PredictionRequest):
+    names = app.state.names
+    if set(request.features) != set(names):
+        raise HTTPException(422, detail={"expected": names})
+    frame = pd.DataFrame([[request.features[n] for n in names]], columns=names)
     try:
-        bundle = load_bundle()
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    names = bundle["feature_names"]
-    if len(request.features) != len(names):
-        raise HTTPException(status_code=422, detail=f"Expected {len(names)} features")
-    values = pd.DataFrame([request.features], columns=names)
-    prediction = int(bundle["model"].predict(values)[0])
-    probabilities = bundle["model"].predict_proba(values)[0].tolist()
-    return {"prediction": prediction, "label": bundle["target_names"][prediction],
-            "probabilities": probabilities}
+        value = app.state.model.predict(frame)[0]
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, detail="Input is incompatible with the approved model") from exc
+    return {"prediction": value.item() if hasattr(value, "item") else value, **health()}
