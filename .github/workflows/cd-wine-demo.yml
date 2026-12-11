@@ -25,6 +25,7 @@ jobs:
           kubectl version --client
       - name: Build agents and start test storage
         run: |
+          mkdir -p .cd-evidence
           docker compose --profile tools build agents
           docker compose up -d --wait minio mlflow
       - name: Train Wine and stop for human review
