@@ -1,0 +1,51 @@
+name: Studio delivery
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        options: [deploy]
+        required: true
+      run_id:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  studio-release:
+    if: ${{ github.ref_name == github.event.repository.default_branch && inputs.phase == 'deploy' && vars.MLOPS_DELIVERY_ENABLED == 'true' }}
+    runs-on: [self-hosted, linux, mlops-release]
+    environment: mlops-deployment
+    concurrency:
+      group: studio-mlops-release
+      cancel-in-progress: false
+    timeout-minutes: 30
+    env:
+      S3_ENDPOINT_URL: ${{ vars.S3_ENDPOINT_URL }}
+      S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+      S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+      KUBE_CONTEXT: ${{ vars.MLOPS_STUDIO_KUBE_CONTEXT }}
+      NAMESPACE: ${{ vars.MLOPS_STUDIO_NAMESPACE }}
+      REPOSITORY: ${{ vars.MLOPS_STUDIO_IMAGE_REPOSITORY }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install -r requirements-ui.txt
+      - name: Deploy and verify approved model
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${S3_ENDPOINT_URL:?}" "${S3_ACCESS_KEY:?}" "${S3_SECRET_KEY:?}"
+          : "${KUBE_CONTEXT:?}" "${NAMESPACE:?}" "${REPOSITORY:?}"
+          sample="$(mktemp "${RUNNER_TEMP}/studio-sample.XXXXXXXX")"
+          trap 'rm -f -- "$sample"' EXIT
+          python -m scripts.studio_sample "$RUN_ID" "$sample"
+          python -m scripts.deploy_release "$RUN_ID" --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --repository "$REPOSITORY" --sample "$sample" --apply --push
