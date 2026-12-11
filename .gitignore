@@ -2,5 +2,6 @@
 data/
 up.log
 __pycache__/
-*.pycpip-*.log
+*.pyc
+pip-*.log
 mlflow.db
