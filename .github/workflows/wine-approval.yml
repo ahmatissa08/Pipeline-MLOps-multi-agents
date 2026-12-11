@@ -1,0 +1,131 @@
+name: Wine - approbation GitHub
+on:
+  push:
+    branches: [test/integration-equipe]
+    paths:
+      - '.github/workflows/wine-approval.yml'
+      - 'scripts/ci_wine_demo.py'
+      - 'scripts/ci_wine_k8s.py'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  OMP_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Entraîner Wine et conserver le candidat
+        run: |
+          set -euo pipefail
+          docker compose --profile tools build agents
+          docker compose up -d --wait minio mlflow
+          docker compose run --rm --no-deps agents python -c 'from core.storage import get_s3; s=get_s3(); [s.create_bucket(Bucket=n) for n in ("raw-data","clean-data","model-registry","pipeline-runs","mlflow")]'
+          docker compose run --rm --no-deps agents python -m scripts.seed_datasets --only wine
+          docker compose run --rm --no-deps -e GITHUB_SHA agents python -m scripts.ci_gate wine
+          docker compose run --rm --no-deps -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT agents python -m scripts.ci_wine_demo stage
+          mkdir -p wine-transfer
+          cp .cd-evidence/approval-request.json wine-transfer/
+          docker compose run --rm --no-deps -T agents python - <<'PY'
+          import base64
+          import json
+          from pathlib import Path
+          from core.storage import list_keys, read_bytes
+          # Storage is new and holds only public Wine demo data.
+          buckets = ("raw-data", "clean-data", "model-registry", "pipeline-runs")
+          objects = {b: {k: base64.b64encode(read_bytes(b, k)).decode() for k in list_keys(b)} for b in buckets}
+          Path("wine-transfer/store.json").write_text(json.dumps(objects), encoding="utf-8")
+          PY
+          cat wine-transfer/approval-request.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wine-candidate-${{ github.run_attempt }}
+          path: wine-transfer/
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    name: Déployer le modèle Wine approuvé
+    needs: train
+    environment: mlops-integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-candidate-${{ github.run_attempt }}
+          path: wine-transfer
+      - name: Vérifier le clic d’approbation et le candidat du run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > wine-reviews.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          proof = json.loads(Path("wine-transfer/approval-request.json").read_text())
+          expected = {"actions_run_id": "GITHUB_RUN_ID", "actions_attempt": "GITHUB_RUN_ATTEMPT", "git_sha": "GITHUB_SHA"}
+          if proof["dataset"] != "wine" or proof["status"] != "WAITING_APPROVAL" or any(str(proof[k]) != os.environ[v] for k, v in expected.items()):
+              raise SystemExit("Le candidat ne correspond pas à cette exécution.")
+          reviews = json.loads(Path("wine-reviews.json").read_text())
+          if not any(r.get("state") == "approved"
+                     and r.get("user", {}).get("login") == "ahmatissa08"
+                     and any(e.get("name") == "mlops-integration" for e in r.get("environments", []))
+                     for r in reviews):
+              raise SystemExit("Pas d’approbation GitHub d’ahmatissa08 pour mlops-integration.")
+          for path, payload in (
+              (Path(".cd-evidence/approval-request.json"), proof),
+              (Path(".cd-local/approval.json"), {**proof, "decision": "approved", "by": "Ahmed"}),
+          ):
+              path.parent.mkdir(exist_ok=True)
+              path.write_text(json.dumps(payload), encoding="utf-8")
+          PY
+      - name: Restaurer le candidat et enregistrer la décision dans Silo
+        run: |
+          set -euo pipefail
+          kind version
+          kubectl version --client
+          docker compose --profile tools build agents
+          docker compose up -d --wait minio mlflow
+          docker compose run --rm --no-deps -T agents python - <<'PY'
+          import base64
+          import json
+          from pathlib import Path
+          from core.storage import get_s3, write_bytes
+          allowed = {"raw-data", "clean-data", "model-registry", "pipeline-runs"}
+          objects = json.loads(Path("wine-transfer/store.json").read_text())
+          if set(objects) != allowed:
+              raise SystemExit("Format du transfert Wine inattendu.")
+          s = get_s3()
+          for bucket in sorted(allowed | {"mlflow"}):
+              s.create_bucket(Bucket=bucket)
+          for bucket, entries in objects.items():
+              for key, data in entries.items():
+                  write_bytes(bucket, key, base64.b64decode(data, validate=True))
+          PY
+          docker compose run --rm --no-deps agents python -m scripts.ci_wine_demo package
+      - name: Vérifier la prédiction sur Kubernetes temporaire
+        run: python3 scripts/ci_wine_k8s.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wine-prediction-proof-${{ github.run_attempt }}
+          path: .cd-evidence/predict-proof.json
+          include-hidden-files: true
+          if-no-files-found: error
+      - name: Supprimer le cluster de ce run
+        if: always()
+        run: kind delete cluster --name mlops-wine
