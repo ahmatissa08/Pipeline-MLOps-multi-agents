@@ -1,3 +1,22 @@
-thresholds:
-  accuracy: 0.90
-  f1: 0.90
+# Quality gate déclaratif : critères RELATIFS, valables pour n'importe quel dataset.
+# Les valeurs sont des points de départ, à calibrer sur les résultats réels.
+classification:                    # binary et multiclass ; métrique principale : f1_macro
+  min_gain_over_dummy: 0.10        # gain relatif minimal sur le modèle trivial (classe majoritaire)
+  max_regression_vs_production: 0.02   # perte relative maximale par rapport au modèle en production
+  max_metric_drop_under_noise: 0.05    # perte relative maximale quand on bruite les variables numériques
+                                       # (bruit additif ; multiplicatif si la moitié des valeurs sont identiques)
+  max_drifted_share: 0.30          # part maximale de variables dont la distribution diffère (train/test)
+  fairness:                        # appliqué seulement si des colonnes sensibles sont déclarées
+    max_demographic_parity_excess: 0.05       # binaire : le modèle ne doit pas aggraver de plus de 5 points
+                                              # l'écart de taux réels déjà présent dans les données
+    max_equalized_odds_difference: 0.30       # binaire
+    max_relative_metric_gap: 0.25             # multiclasse
+regression:                        # métrique principale : rmse (plus petit = meilleur)
+  min_gain_over_dummy: 0.10        # réduction relative du RMSE par rapport à prédire la moyenne
+  max_regression_vs_production: 0.05
+  max_metric_drop_under_noise: 0.10
+  max_drifted_share: 0.30
+  fairness:
+    max_relative_metric_gap: 0.25
+human_approval:
+  required: true                   # approbation humaine toujours exigée avant la production
