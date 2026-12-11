@@ -1,17 +1,35 @@
 name: MLOps pipeline
 on:
   push:
-    branches: [main]
+    branches: [main, 'test/ci-wine-20261211']
   pull_request:
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   pipeline:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - run: pip install -r requirements.txt
-      - run: python -m baseline.run_pipeline
-      - run: pytest -q
+          persist-credentials: false
+      - name: Build the agents on this ephemeral runner
+        run: docker compose --profile tools build agents
+      - name: Start the test backend
+        run: docker compose up -d --wait minio mlflow
+      - name: Ingest Wine and run the real agents
+        run: |
+          docker compose run --rm --no-deps agents python -c 'from core.storage import get_s3; s=get_s3(); present={x["Name"] for x in s.list_buckets()["Buckets"]}; [s.create_bucket(Bucket=n) for n in ("raw-data","clean-data","model-registry","pipeline-runs","mlflow") if n not in present]'
+          docker compose run --rm --no-deps agents python -m scripts.seed_datasets --only wine
+          docker compose run --rm --no-deps -e GITHUB_SHA="$GITHUB_SHA" agents python -m scripts.ci_gate wine
+      - name: Run tests
+        run: docker compose run --rm --no-deps agents python -m pytest -q
+      - name: Save the gate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-gate-evidence
+          path: .ci-evidence/
+          include-hidden-files: true
+          if-no-files-found: ignore
