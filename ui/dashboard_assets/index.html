@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MLOps Studio · Console de pipeline</title><link rel="stylesheet" href="/app.css"><script src="/app.js" defer></script></head>
+<body>
+<header class="bar"><div class="brand"><span class="logo"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9M8 5.2l8 4.6"/></svg></span><div>MLOps <b>Studio</b><small>CONSOLE DE PIPELINE</small></div></div><nav class="studio-nav" aria-label="Navigation Studio"><a href="/" id="navNew">Nouveau dépôt</a><a href="/?page=historique" id="navHistory">Historique</a></nav></header>
+<main>
+<section class="hero" id="newHero"><div><div class="eyebrow"><span></span> ESPACE D’EXPÉRIMENTATION</div><h1>Du dataset<br>à la <em>décision.</em></h1><p>Déposez un CSV, choisissez la colonne à prédire et suivez chaque agent au travail jusqu’à la validation humaine.</p></div><svg class="hero-art" viewBox="0 0 420 240" fill="none" aria-hidden="true"><defs><pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0v22" stroke="#415a70" opacity=".35"/></pattern><linearGradient id="fade"><stop stop-color="#131f32"/><stop offset="1" stop-color="#152739"/></linearGradient></defs><path fill="url(#grid)" d="M0 0H420V240H0z"/><circle cx="257" cy="120" r="85" stroke="#4e6e83" stroke-dasharray="4 6"/><circle cx="257" cy="120" r="106" stroke="#34495c"/><path d="M27 173h55l44-53h131l41-62h104M130 120l37 66h139l45-41h50" stroke="#61ddd1" stroke-width="2" opacity=".65"/><path d="M257 79l35 20v41l-35 21-35-21V99l35-20Z" fill="url(#fade)" stroke="#7ce8d4" stroke-width="2"/><path d="m222 99 35 20 35-20m-35 20v42" stroke="#7ce8d4" stroke-width="2"/><g fill="#80ecd9"><circle cx="27" cy="173" r="5"/><circle cx="126" cy="120" r="5"/><circle cx="167" cy="186" r="5"/><circle cx="351" cy="145" r="5"/><circle cx="402" cy="58" r="5"/></g></svg></section>
+<section id="historyPage" class="history-page" hidden>
+  <div class="card"><div class="label">ESPACE D’ARCHIVES</div><h1>Historique des exécutions</h1>
+  <p class="muted">Rouvrez un run sans déposer de fichier ni réentraîner le modèle.</p>
+  <form id="reopen" class="history-form"><label class="field" for="runInput">Retrouver une exécution</label><div><input id="runInput" type="text" placeholder="AAAAMMJJ-HHMMSS-xxxx" autocomplete="off" spellcheck="false" required><button class="secondary">Ouvrir</button></div></form>
+  <p id="historyMessage" class="message" aria-live="polite"></p>
+  <h2>Exécutions enregistrées</h2><ul id="historyList" class="history-list"></ul></div>
+</section>
+<div class="layout">
+<section class="card input" id="uploadPane" aria-labelledby="uploadTitle"><div class="label">01 / SOURCE DE DONNÉES</div><h2 id="uploadTitle">Nouveau dataset</h2><p class="muted">Les fichiers restent dans votre environnement local.</p>
+<label id="drop" class="drop" for="file"><input type="file" id="file" accept=".csv,text/csv"><span class="upload-icon" aria-hidden="true">↑</span><strong id="fileName">Déposez votre fichier CSV</strong><span id="fileInfo">ou cliquez pour parcourir</span><small>CSV · 10 Mio maximum</small></label>
+<div id="previewStatus" class="message" aria-live="polite"></div>
+<div id="config" hidden>
+<label class="field" for="target">Colonne à prédire</label><select id="target"><option value="">Sélectionner la cible</option></select>
+<details class="config-details"><summary>Aperçu des données</summary><div class="scroll" id="preview"></div></details>
+<details class="config-details"><summary>Contrôle d’équité <span>(facultatif)</span></summary><div id="sensitive"></div></details>
+</div>
+<button type="button" id="launch" class="primary" disabled>Lancer le pipeline <span aria-hidden="true">→</span></button>
+
+</section>
+<section class="card monitor" id="monitorPane" aria-labelledby="monitorTitle"><div class="label">02 / SUIVI DU PIPELINE</div><div class="monitor-head"><h2 id="monitorTitle">Activité des agents</h2><span class="pill idle" id="runStatus" aria-live="polite">Prêt à démarrer</span></div>
+<div class="run-meta"><span id="runRef">Aucune exécution sélectionnée</span><span id="total">Calcul : —</span></div>
+<div class="active-banner" id="activity"><span class="signal"></span><div><b id="headline">En attente d’un dataset</b><p id="timing">Une fois lancé, le tableau s’actualise toutes les 2 secondes.</p></div></div>
+<ol id="timeline" class="timeline"></ol>
+<div id="connection" class="message" aria-live="polite"></div>
+</section>
+</div>
+<div id="results" class="results" hidden>
+<section class="card"><div class="label">03 / CONTRÔLE QUALITÉ</div><h2>Résultats du modèle</h2><p id="quality"></p><ul id="gateReasons" class="reasons"></ul>
+<form id="decision" hidden><hr><h3>Décision humaine</h3><p class="muted" id="decisionHelp">L’approbation enregistre la version dans le registre. Elle ne déploie rien sur Kubernetes.</p><div id="decisionFields"><label class="field" for="reviewer">Nom de la personne qui décide</label><input id="reviewer" type="text" maxlength="100" required><label class="field" for="comment">Commentaire (facultatif)</label><input id="comment" type="text" maxlength="500"></div><div class="actions"><button type="submit" class="primary" id="approve" value="approved">Approuver</button><button type="submit" class="secondary danger" id="reject" value="rejected">Refuser</button><button type="button" class="secondary" id="resume" hidden>Reprendre l’exécution</button></div></form><div id="decisionMessage" class="message" aria-live="polite"></div>
+<section id="deployPanel" class="deploy-panel" hidden aria-labelledby="deployTitle"><hr>
+<h3 id="deployTitle">Déploiement Kubernetes</h3>
+<p id="deployStatus" class="muted" aria-live="polite"></p>
+<div class="actions"><button type="button" class="primary" id="deployButton" disabled>Déployer sur Kubernetes</button>
+<a id="deployLink" target="_blank" rel="noopener noreferrer" hidden>Suivre dans GitHub Actions ↗</a>
+</div></section>
+</section>
+<section class="card"><div class="label">04 / TRAÇABILITÉ</div><h2>Journal des agents</h2><div id="journal" class="journal"></div></section>
+</div>
+</main>
+<footer><span>MLOps Studio · Pipeline multi-agents</span><span>Les durées sont mesurées, pas simulées.</span></footer>
+</body></html>
