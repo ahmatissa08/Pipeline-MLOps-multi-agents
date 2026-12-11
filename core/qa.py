@@ -25,10 +25,11 @@ from sklearn.metrics import (
 
 from core.contract import PRIMARY_METRIC, SEED
 
-NOISE_STD_FRACTION = 0.10  # bruit gaussien = 10 % de l'écart-type de chaque variable numérique
+NOISE_STD_FRACTION = 0.10  # bruit = 10 % de l'écart-type (ou de la valeur, voir robustness_check)
 NOISE_REPEATS = 3
+POINT_MASS_SHARE = 0.5  # au moins la moitié des valeurs identiques : bruit multiplicatif (révision B)
 DRIFT_P_VALUE = 0.01
-MIN_GROUP_SIZE = 30  # groupes plus petits ignorés pour l'équité
+MIN_GROUP_SIZE = 100  # groupes plus petits ignorés pour l'équité (révision A : 30 -> 100)
 _CLASSIFICATION = ("binary", "multiclass")
 
 
@@ -91,31 +92,49 @@ def dummy_metrics(X_train, y_train, X_test, y_test, task_type: str) -> dict[str,
 # ---------------------------------------------------------------------------
 # Robustesse au bruit
 # ---------------------------------------------------------------------------
+def _has_point_mass(values: pd.Series) -> bool:
+    """Au moins la moitié des valeurs sont identiques (ex. un gain en capital nul pour 90 % des
+    lignes). Ce cas inclut celui d'un écart interquartile nul."""
+    v = values.dropna()
+    return bool(len(v) and v.value_counts(normalize=True).iloc[0] >= POINT_MASS_SHARE)
+
+
 def robustness_check(
     model, X: pd.DataFrame, y: pd.Series, task_type: str, numeric_features: list[str]
-) -> dict[str, float] | None:
-    """Perturbe les variables numériques et mesure la perte relative sur la métrique principale."""
+) -> dict[str, Any] | None:
+    """Perturbe les variables numériques et mesure la perte relative sur la métrique principale.
+
+    Protocole REVISÉ (utilisé par le gate) : bruit additif de 10 % de l'écart-type, SAUF pour les
+    variables dont au moins la moitié des valeurs sont identiques, où le bruit est multiplicatif
+    (valeur x (1 + 10 % de bruit)) : un bruit additif y transformerait des zéros en valeurs qui
+    n'existent pas. Protocole INITIAL (additif partout) conservé dans `relative_drop_additive`."""
     cols = [c for c in numeric_features if c in X.columns]
     if not cols:
         return None
     _, higher = PRIMARY_METRIC[task_type]
     clean = primary_value(y, model.predict(X), task_type)
     base = X[cols].astype(float)
-    scale = base.std(ddof=0).fillna(0.0).to_numpy() * NOISE_STD_FRACTION
+    std = base.std(ddof=0).fillna(0.0).to_numpy()
+    point_mass = [c for c in cols if _has_point_mass(base[c])]
+    is_mult = np.array([c in point_mass for c in cols])
     rng = np.random.default_rng(SEED)
-    noisy_values = []
+    revised, additive = [], []
     for _ in range(NOISE_REPEATS):
-        noise = rng.normal(0.0, 1.0, size=base.shape) * scale
-        Xn = X.copy()
-        Xn[cols] = base + noise
-        noisy_values.append(primary_value(y, model.predict(Xn), task_type))
-    noisy = float(np.mean(noisy_values))
+        eps = rng.normal(0.0, 1.0, size=base.shape)
+        add = base.to_numpy() + eps * std * NOISE_STD_FRACTION
+        mult = base.to_numpy() * (1.0 + eps * NOISE_STD_FRACTION)
+        for values, store in ((np.where(is_mult, mult, add), revised), (add, additive)):
+            Xn = X.copy()
+            Xn[cols] = pd.DataFrame(values, index=base.index, columns=cols)
+            store.append(primary_value(y, model.predict(Xn), task_type))
     return {
         "noise_std_fraction": NOISE_STD_FRACTION,
         "n_numeric_features": float(len(cols)),
+        "multiplicative_features": point_mass,
         "metric_clean": float(clean),
-        "metric_noisy": noisy,
-        "relative_drop": float(-relative_gain(noisy, clean, higher)),  # positif = dégradation
+        "metric_noisy": float(np.mean(revised)),
+        "relative_drop": float(-relative_gain(float(np.mean(revised)), clean, higher)),  # + = dégradation
+        "relative_drop_additive": float(-relative_gain(float(np.mean(additive)), clean, higher)),
     }
 
 
@@ -169,8 +188,9 @@ def fairness_report(
 ) -> dict[str, Any] | None:
     """Écarts entre groupes pour chaque colonne sensible. None si aucune n'est déclarée.
 
-    Binaire : parité démographique (écart de taux de prédictions positives) et
-    écart des chances égalisées (max des écarts de TPR et de FPR).
+    Binaire : parité démographique (écart de taux de prédictions positives), écart des taux
+    RÉELS dans les données, excès du modèle (parité moins écart des données) et écart des
+    chances égalisées (max des écarts de TPR et de FPR).
     Tous types : écart de la métrique principale entre groupes."""
     if not sensitive:
         return None
@@ -193,6 +213,9 @@ def fairness_report(
         if len(kept) < 2:
             skipped.append(f"{feat} : moins de 2 groupes d'au moins {MIN_GROUP_SIZE} lignes")
             continue
+        ignored = {str(g): int(sizes[g]) for g in sizes.index if g not in kept}
+        if ignored:  # jamais en silence : les petits groupes écartés sont signalés
+            skipped.append(f"{feat} : groupes de moins de {MIN_GROUP_SIZE} lignes ignorés {ignored}")
         rows: dict[str, dict] = {}
         for name in kept:
             m = (groups == name).to_numpy()
@@ -200,17 +223,24 @@ def fairness_report(
             row: dict[str, Any] = {"n": int(m.sum()), metric_name: primary_value(yt, yp, task_type)}
             if positive is not None:
                 is_pos = yt == positive
+                row["base_rate"] = float(is_pos.mean())  # taux RÉEL de positifs dans les données
                 row["selection_rate"] = float((yp == positive).mean())
                 row["tpr"] = float((yp[is_pos] == positive).mean()) if is_pos.any() else None
                 row["fpr"] = float((yp[~is_pos] == positive).mean()) if (~is_pos).any() else None
             rows[str(name)] = row
-        detail: dict[str, Any] = {"groups": rows}
+        detail: dict[str, Any] = {"groups": rows, "ignored_groups": ignored}
         values = [r[metric_name] for r in rows.values()]
         detail["metric_gap"] = float(max(values) - min(values))
         detail["relative_metric_gap"] = float(detail["metric_gap"] / max(abs(overall), 1e-12))
         if positive is not None:
             sel = [r["selection_rate"] for r in rows.values()]
             detail["demographic_parity_difference"] = float(max(sel) - min(sel))
+            base_rates = [r["base_rate"] for r in rows.values()]
+            detail["base_rate_gap"] = float(max(base_rates) - min(base_rates))
+            # excès du modèle : parité mesurée MOINS l'écart déjà présent dans les données
+            detail["demographic_parity_excess"] = float(
+                detail["demographic_parity_difference"] - detail["base_rate_gap"]
+            )
             gaps = []
             for k in ("tpr", "fpr"):
                 v = [r[k] for r in rows.values() if r[k] is not None]
@@ -226,6 +256,10 @@ def fairness_report(
             summary["max_demographic_parity_difference"] = max(
                 d["demographic_parity_difference"] for d in features.values()
             )
+            summary["max_demographic_parity_excess"] = max(
+                d["demographic_parity_excess"] for d in features.values()
+            )
+            summary["max_base_rate_gap"] = max(d["base_rate_gap"] for d in features.values())
             eo = [d["equalized_odds_difference"] for d in features.values()
                   if d.get("equalized_odds_difference") is not None]
             if eo:
@@ -240,7 +274,7 @@ def flatten_fairness(report: dict | None) -> dict[str, float] | None:
     flat = dict(report["summary"])
     for feat, d in report["features"].items():
         for key in ("metric_gap", "relative_metric_gap", "demographic_parity_difference",
-                    "equalized_odds_difference"):
+                    "demographic_parity_excess", "base_rate_gap", "equalized_odds_difference"):
             if d.get(key) is not None:
                 flat[f"{feat}.{key}"] = float(d[key])
     return flat

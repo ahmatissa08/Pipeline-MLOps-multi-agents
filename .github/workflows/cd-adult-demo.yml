@@ -1,0 +1,71 @@
+name: Adult isolated CD demonstration
+on:
+  push:
+    branches: ['test/ci-wine-20261211']
+    paths:
+      - '.github/workflows/cd-adult-demo.yml'
+      - 'scripts/ci_adult_*.py'
+permissions:
+  contents: read
+jobs:
+  isolated-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify runner tools
+        run: |
+          kind version
+          kubectl version --client
+      - name: Build agents and start test storage
+        run: |
+          mkdir -p .cd-evidence
+          docker compose --profile tools build agents
+          docker compose up -d --wait minio mlflow
+      - name: Verify the fixed QA protocol
+        run: docker compose run --rm --no-deps -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 agents python -m pytest -q tests/test_qa.py
+      - name: Train Adult and stop for human review
+        run: |
+          docker compose run --rm --no-deps agents python -c 'from core.storage import get_s3; s=get_s3(); present={x["Name"] for x in s.list_buckets()["Buckets"]}; [s.create_bucket(Bucket=n) for n in ("raw-data","clean-data","model-registry","pipeline-runs","mlflow") if n not in present]'
+          docker compose run --rm --no-deps agents python -m scripts.seed_datasets --only adult
+          docker compose run --rm --no-deps -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 -e GITHUB_SHA agents python -m scripts.ci_gate adult
+          docker compose run --rm --no-deps -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT agents python -m scripts.ci_adult_demo stage
+      - name: Save gate outcome even when promotion is refused
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adult-quality-gate
+          path: .ci-evidence/gate.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+      - name: Save approval request (no model files)
+        uses: actions/upload-artifact@v4
+        with:
+          name: adult-approval-request
+          path: .cd-evidence/approval-request.json
+          include-hidden-files: true
+          if-no-files-found: error
+      - name: Wait for human approval (test branch only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_adult_wait.py
+      - name: Register and package the exact approved model
+        run: docker compose run --rm --no-deps agents python -m scripts.ci_adult_demo package
+      - name: Deploy and verify approved model
+        run: python3 scripts/ci_adult_k8s.py
+      - name: Save verified prediction
+        uses: actions/upload-artifact@v4
+        with:
+          name: adult-prediction-proof
+          path: .cd-evidence/predict-proof.json
+          include-hidden-files: true
+          if-no-files-found: error
+      - name: Remove only this runner’s temporary cluster
+        if: always()
+        run: kind delete cluster --name mlops-adult
