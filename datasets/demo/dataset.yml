@@ -1,0 +1,3 @@
+csv: iris.csv
+target: species
+task: multiclass
