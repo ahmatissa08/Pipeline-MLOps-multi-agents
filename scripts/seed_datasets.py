@@ -13,6 +13,7 @@ from sklearn.datasets import (
     fetch_california_housing,
     fetch_openml,
     load_diabetes,
+    load_iris,
     load_wine,
 )
 
@@ -35,6 +36,8 @@ def _diabetes():
 def _california():
     return fetch_california_housing(as_frame=True).frame
 
+def _iris():
+    return load_iris(as_frame=True).frame.rename(columns={"target": "species"})
 
 DATASETS = {
     "adult": {
@@ -57,6 +60,10 @@ DATASETS = {
     "california_housing": {
         "loader": _california,
         "config": {"name": "california_housing", "target": "MedHouseVal", "task": "auto"},
+    },
+        "iris": {
+        "loader": _iris,
+        "config": {"name": "iris", "target": "species", "task": "multiclass"},
     },
 }
 
